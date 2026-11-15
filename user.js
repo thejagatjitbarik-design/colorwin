@@ -435,7 +435,7 @@ function updateUI() {
     if (!currentUser) return;
     document.getElementById('balance-amount').textContent = Math.floor(currentUser.balance);
     document.getElementById('profile-username').textContent = currentUser.username;
-    document.getElementById('profile-avatar').textContent = currentUser.username.charAt(0).toUpperCase();
+    document.getElementById('profile-avatar').textContent = (currentUser.username || 'U').charAt(0).toUpperCase();
 
     const phoneEl = document.getElementById('profile-phone');
     if (phoneEl) phoneEl.textContent = currentUser.phone ? `Phone: ${currentUser.phone}` : 'Phone: Not set';
@@ -544,20 +544,17 @@ function connectSocket() {
     });
 
     socket.on('bet:placed', (data) => {
-        currentUser.balance = data.newBalance;
-        document.getElementById('balance-amount').textContent = Math.floor(data.newBalance);
+        if (data.newBalance !== undefined && currentUser) {
+            currentUser.balance = data.newBalance;
+            const balEl = document.getElementById('balance-amount');
+            if (balEl) balEl.textContent = Math.floor(data.newBalance);
+        }
         if (data.allMyBets) {
             myActiveBets = data.allMyBets;
         } else if (data.bet) {
             myActiveBets.push(data.bet);
         }
         renderMyActiveBets();
-        const betCol = (data.bet ? data.bet.color : data.color) || '';
-        const betAmt = (data.bet ? data.bet.amount : data.amount) || '';
-        showBetStatus(`✅ Bet placed: ${betCol.toUpperCase()} for ₹${betAmt}`, 'success');
-        // Unselect button so player can easily select another color or place more bets!
-        selectedColor = null;
-        document.querySelectorAll('.color-btn').forEach(b => b.classList.remove('selected'));
         if (currentRoundTimeLeft > 30 && isRoundBettingOpen) {
             setBettingEnabled(true);
         }
@@ -840,6 +837,7 @@ async function loadMyActiveBets() {
 
 // ─── Betting ───────────────────────────────────────────────────────────────────
 function selectColor(color) {
+    hideBetStatus();
     if (currentRoundTimeLeft <= 30 || !isRoundBettingOpen) {
         return showBetStatus('🔒 Betting is locked for the last 30 seconds!', 'error');
     }
@@ -851,6 +849,7 @@ function selectColor(color) {
 }
 
 function setAmount(val) {
+    hideBetStatus();
     document.getElementById('bet-amount').value = val;
     SoundFX.playChip();
     document.querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
@@ -859,6 +858,7 @@ function setAmount(val) {
 
 async function placeBet() {
     if (!selectedColor) return showBetStatus('Select a color first!', 'error');
+    const chosenColor = selectedColor;
     const amount = parseInt(document.getElementById('bet-amount').value);
     if (!amount || amount < 10) return showBetStatus('Minimum bet is ₹10', 'error');
 
@@ -873,7 +873,7 @@ async function placeBet() {
         const res = await fetch(API + '/api/bet', {
             method: 'POST',
             headers: authHeaders(),
-            body: JSON.stringify({ color: selectedColor, amount })
+            body: JSON.stringify({ color: chosenColor, amount })
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error);
@@ -884,10 +884,12 @@ async function placeBet() {
         }
         if (data.newBalance !== undefined && currentUser) {
             currentUser.balance = data.newBalance;
-            document.getElementById('balance-amount').textContent = Math.floor(data.newBalance);
+            const balEl = document.getElementById('balance-amount');
+            if (balEl) balEl.textContent = Math.floor(data.newBalance);
         }
 
-        showBetStatus(`✅ Bet placed: ${selectedColor.toUpperCase()} for ₹${amount}!`, 'success');
+        const displayCol = String(chosenColor || (data.bet ? data.bet.color : '') || '').toUpperCase();
+        showBetStatus(`✅ Bet placed: ${displayCol} for ₹${amount}!`, 'success');
         selectedColor = null;
         document.querySelectorAll('.color-btn').forEach(b => b.classList.remove('selected'));
     } catch (err) {
@@ -905,7 +907,11 @@ function showBetStatus(msg, type) {
     el.textContent = msg;
     el.className = `bet-status ${type}`;
     el.classList.remove('hidden');
-    if (type === 'success') setTimeout(() => el.classList.add('hidden'), 3500);
+    setTimeout(() => {
+        if (el.textContent === msg) {
+            el.classList.add('hidden');
+        }
+    }, type === 'success' ? 3500 : 4000);
 }
 
 function hideBetStatus() {
@@ -944,7 +950,7 @@ function addResultDot(color) {
     const strip = document.getElementById('results-strip');
     const dot = document.createElement('div');
     dot.className = `strip-dot ${color}`;
-    dot.textContent = color.charAt(0).toUpperCase();
+    dot.textContent = String(color || '?').charAt(0).toUpperCase();
     strip.prepend(dot);
     if (strip.children.length > 10) strip.lastChild.remove();
 }
@@ -1619,7 +1625,7 @@ async function loadColorHistory() {
                 recentContainer.innerHTML = list.slice(0, 10).map(r => `
                     <div style="flex:0 0 auto;display:flex;flex-direction:column;align-items:center;background:rgba(255,255,255,0.04);border:1px solid var(--card-border);border-radius:10px;padding:6px 10px;min-width:55px">
                         <span style="font-size:0.65rem;color:var(--text-dim)">#${String(r.id).slice(-4)}</span>
-                        <div class="strip-dot ${r.result}" style="width:28px;height:28px;font-size:0.75rem;margin:4px 0">${r.result.charAt(0).toUpperCase()}</div>
+                        <div class="strip-dot ${r.result}" style="width:28px;height:28px;font-size:0.75rem;margin:4px 0">${String(r.result || '?').charAt(0).toUpperCase()}</div>
                         <span style="font-size:0.7rem;font-weight:700;text-transform:capitalize;color:${r.result === 'red' ? '#e74c3c' : r.result === 'green' ? '#2ecc71' : '#9b59b6'}">${r.result}</span>
                     </div>
                 `).join('');
@@ -1911,7 +1917,7 @@ function openViewTicketModal(ticketId) {
 function renderTicketConversation(t) {
     const badgeEl = document.getElementById('vt-status-badge');
     if (badgeEl) {
-        badgeEl.textContent = t.status.toUpperCase().replace('_', ' ');
+        badgeEl.textContent = String(t.status || 'open').toUpperCase().replace('_', ' ');
         badgeEl.style.background = t.status === 'resolved' ? 'rgba(46,204,113,0.2)' : t.status === 'in_progress' ? 'rgba(52,152,219,0.2)' : 'rgba(241,196,15,0.2)';
         badgeEl.style.color = t.status === 'resolved' ? '#2ecc71' : t.status === 'in_progress' ? '#3498db' : '#f1c40f';
     }
