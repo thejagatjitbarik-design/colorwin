@@ -8,6 +8,9 @@ let isRegister = false;
 let notifCount = 0;
 let currentScreenshotBase64 = null;
 let currentAssignedAccountName = 'Main Deposit Gateway';
+let myActiveBets = [];
+let currentRoundTimeLeft = 120;
+let isRoundBettingOpen = true;
 
 // ─── Helpers: Escape HTML & Attributes ──────────────────────────────────────────
 function escapeHtml(str) {
@@ -505,10 +508,30 @@ function connectSocket() {
         selectedColor = null;
         document.querySelectorAll('.color-btn').forEach(b => b.classList.remove('selected'));
         hideBetStatus();
+        myActiveBets = [];
+        renderMyActiveBets();
+        isRoundBettingOpen = true;
+        setBettingEnabled(true);
         const gamePage = document.getElementById('page-game');
         if (gamePage && !gamePage.classList.contains('hidden')) {
             SoundFX.playGameOpen();
         }
+    });
+
+    socket.on('round:my_bets', (data) => {
+        myActiveBets = data.bets || [];
+        renderMyActiveBets();
+    });
+
+    socket.on('bets:locked', (data) => {
+        isRoundBettingOpen = false;
+        setBettingEnabled(false);
+        const phase = document.getElementById('timer-phase');
+        if (phase) {
+            phase.textContent = '🔒 Bets Locked (Last 30s)';
+            phase.style.color = '#e74c3c';
+        }
+        showBetStatus('⏳ Last 30 seconds: All bets are locked!', 'error');
     });
 
     socket.on('timer:tick', (data) => updateTimer(data.timeLeft));
@@ -516,19 +539,36 @@ function connectSocket() {
     socket.on('timer:expired', () => {
         document.getElementById('timer-phase').textContent = 'Betting Closed';
         document.getElementById('timer-display').textContent = '00:00';
+        isRoundBettingOpen = false;
         setBettingEnabled(false);
     });
 
     socket.on('bet:placed', (data) => {
         currentUser.balance = data.newBalance;
         document.getElementById('balance-amount').textContent = Math.floor(data.newBalance);
-        showBetStatus(`Bet placed: ${data.color.toUpperCase()} for ₹${data.amount}`, 'success');
+        if (data.allMyBets) {
+            myActiveBets = data.allMyBets;
+        } else if (data.bet) {
+            myActiveBets.push(data.bet);
+        }
+        renderMyActiveBets();
+        const betCol = (data.bet ? data.bet.color : data.color) || '';
+        const betAmt = (data.bet ? data.bet.amount : data.amount) || '';
+        showBetStatus(`✅ Bet placed: ${betCol.toUpperCase()} for ₹${betAmt}`, 'success');
+        // Unselect button so player can easily select another color or place more bets!
+        selectedColor = null;
+        document.querySelectorAll('.color-btn').forEach(b => b.classList.remove('selected'));
+        if (currentRoundTimeLeft > 30 && isRoundBettingOpen) {
+            setBettingEnabled(true);
+        }
     });
 
     socket.on('bet:result', (data) => {
         currentUser.balance = data.newBalance;
         document.getElementById('balance-amount').textContent = Math.floor(data.newBalance);
         showResultPopup(data);
+        myActiveBets = [];
+        renderMyActiveBets();
     });
 
     socket.on('commission:earned', (data) => {
@@ -604,7 +644,10 @@ function showSessionReplaced() {
 
 // ─── Game State & Maintenance UI ──────────────────────────────────────────────
 function updateGameState(state) {
-    updateTimer(state.timeLeft);
+    if (state.timeLeft !== undefined) {
+        currentRoundTimeLeft = state.timeLeft;
+        updateTimer(state.timeLeft);
+    }
     const phase = document.getElementById('timer-phase');
     const maintenanceBanner = document.getElementById('maintenance-banner');
     const betSection = document.getElementById('bet-section');
@@ -612,7 +655,11 @@ function updateGameState(state) {
     if (state.maintenanceMode) {
         if (maintenanceBanner) maintenanceBanner.classList.remove('hidden');
         if (betSection) betSection.style.display = 'none';
-        phase.textContent = '🛠️ Maintenance';
+        if (phase) {
+            phase.textContent = '🛠️ Maintenance';
+            phase.style.color = 'var(--gold)';
+        }
+        isRoundBettingOpen = false;
         setBettingEnabled(false);
         return;
     } else {
@@ -620,20 +667,42 @@ function updateGameState(state) {
         if (betSection) betSection.style.display = 'block';
     }
 
-    if (state.phase === 'betting' && state.bettingOpen) {
-        phase.textContent = '🟢 Betting Open';
-        setBettingEnabled(true);
-    } else if (state.phase === 'betting' && !state.bettingOpen) {
-        phase.textContent = '🔒 Bets Locked';
-        setBettingEnabled(false);
+    if (state.phase === 'betting') {
+        if (state.timeLeft <= 30 || !state.bettingOpen) {
+            if (phase) {
+                phase.textContent = '🔒 Bets Locked (Last 30s)';
+                phase.style.color = '#e74c3c';
+            }
+            isRoundBettingOpen = false;
+            setBettingEnabled(false);
+        } else {
+            if (phase) {
+                phase.textContent = '🟢 Betting Open';
+                phase.style.color = 'var(--success)';
+            }
+            isRoundBettingOpen = true;
+            setBettingEnabled(true);
+        }
     } else if (state.phase === 'closed') {
-        phase.textContent = '⏳ Result Calculating...';
+        if (phase) {
+            phase.textContent = '⏳ Result Calculating...';
+            phase.style.color = 'var(--gold)';
+        }
+        isRoundBettingOpen = false;
         setBettingEnabled(false);
     } else if (state.phase === 'result') {
-        phase.textContent = `Result: ${(state.result || '').toUpperCase()}`;
+        if (phase) {
+            phase.textContent = `Result: ${(state.result || '').toUpperCase()}`;
+            phase.style.color = '#fff';
+        }
+        isRoundBettingOpen = false;
         setBettingEnabled(false);
     } else {
-        phase.textContent = 'Waiting...';
+        if (phase) {
+            phase.textContent = 'Waiting...';
+            phase.style.color = 'var(--text-dim)';
+        }
+        isRoundBettingOpen = false;
         setBettingEnabled(false);
     }
 
@@ -643,21 +712,137 @@ function updateGameState(state) {
 }
 
 function updateTimer(timeLeft) {
+    currentRoundTimeLeft = timeLeft;
     const mins = Math.floor(Math.max(0, timeLeft) / 60);
     const secs = Math.max(0, timeLeft) % 60;
-    document.getElementById('timer-display').textContent = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    const timerDisplay = document.getElementById('timer-display');
+    if (timerDisplay) {
+        timerDisplay.textContent = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    }
     const pct = (timeLeft / 120) * 100;
-    document.getElementById('timer-circle').style.setProperty('--progress', `${pct}%`);
+    const timerCircle = document.getElementById('timer-circle');
+    if (timerCircle) {
+        timerCircle.style.setProperty('--progress', `${pct}%`);
+    }
+
+    const phase = document.getElementById('timer-phase');
+    if (phase && phase.textContent !== '🛠️ Maintenance' && phase.textContent !== '⏳ Result Calculating...' && !phase.textContent.startsWith('Result:')) {
+        if (timeLeft <= 30 && timeLeft > 0) {
+            // Last 30 seconds: STRICT LOCK!
+            phase.textContent = '🔒 Bets Locked (Last 30s)';
+            phase.style.color = '#e74c3c';
+            isRoundBettingOpen = false;
+            setBettingEnabled(false);
+        } else if (timeLeft > 30) {
+            // First 1:30 min (90s): OPEN FOR BETTING!
+            phase.textContent = '🟢 Betting Open';
+            phase.style.color = 'var(--success)';
+            isRoundBettingOpen = true;
+            setBettingEnabled(true);
+        }
+    }
 }
 
 function setBettingEnabled(enabled) {
-    document.querySelectorAll('.color-btn').forEach(b => b.disabled = !enabled);
+    // If we're within the last 30s or betting is closed, strictly disable
+    const effectivelyEnabled = enabled && isRoundBettingOpen && currentRoundTimeLeft > 30;
+    document.querySelectorAll('.color-btn').forEach(b => b.disabled = !effectivelyEnabled);
     const btn = document.getElementById('place-bet-btn');
-    if (btn) btn.disabled = !enabled;
+    if (btn) btn.disabled = !effectivelyEnabled;
+}
+
+// ─── Active Bets This Round UI ────────────────────────────────────────────────
+function renderMyActiveBets() {
+    const container = document.getElementById('active-round-bets');
+    const list = document.getElementById('arb-list');
+    const countEl = document.getElementById('arb-count');
+    const totalEl = document.getElementById('arb-total');
+
+    const badgeRed = document.getElementById('color-badge-red');
+    const badgeGreen = document.getElementById('color-badge-green');
+    const badgeViolet = document.getElementById('color-badge-violet');
+
+    if (!container || !list) return;
+
+    if (!myActiveBets || myActiveBets.length === 0) {
+        container.classList.add('hidden');
+        list.innerHTML = '';
+        if (badgeRed) { badgeRed.classList.add('hidden'); badgeRed.textContent = '₹0'; }
+        if (badgeGreen) { badgeGreen.classList.add('hidden'); badgeGreen.textContent = '₹0'; }
+        if (badgeViolet) { badgeViolet.classList.add('hidden'); badgeViolet.textContent = '₹0'; }
+        return;
+    }
+
+    container.classList.remove('hidden');
+    if (countEl) countEl.textContent = myActiveBets.length;
+
+    let totalAmount = 0;
+    const totalsByColor = { red: 0, green: 0, violet: 0 };
+
+    list.innerHTML = myActiveBets.map(b => {
+        const amt = Number(b.amount || 0);
+        totalAmount += amt;
+        const col = (b.color || '').toLowerCase();
+        if (totalsByColor[col] !== undefined) totalsByColor[col] += amt;
+
+        let icon = '🔴';
+        let bg = 'linear-gradient(135deg, #e74c3c, #c0392b)';
+        if (col === 'green') { icon = '🟢'; bg = 'linear-gradient(135deg, #2ecc71, #27ae60)'; }
+        if (col === 'violet') { icon = '🟣'; bg = 'linear-gradient(135deg, #9b59b6, #8e44ad)'; }
+
+        return `
+            <div style="display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:20px;font-size:0.75rem;font-weight:700;color:#fff;background:${bg};box-shadow:0 2px 8px rgba(0,0,0,0.25)">
+                <span>${icon} ${col.toUpperCase()}</span>
+                <span style="background:rgba(0,0,0,0.35);padding:1px 6px;border-radius:10px">₹${amt}</span>
+            </div>
+        `;
+    }).join('');
+
+    if (totalEl) totalEl.textContent = `Total: ₹${totalAmount}`;
+
+    // Update on-button placed indicators
+    if (badgeRed) {
+        if (totalsByColor.red > 0) {
+            badgeRed.textContent = `₹${totalsByColor.red} placed`;
+            badgeRed.classList.remove('hidden');
+        } else {
+            badgeRed.classList.add('hidden');
+        }
+    }
+    if (badgeGreen) {
+        if (totalsByColor.green > 0) {
+            badgeGreen.textContent = `₹${totalsByColor.green} placed`;
+            badgeGreen.classList.remove('hidden');
+        } else {
+            badgeGreen.classList.add('hidden');
+        }
+    }
+    if (badgeViolet) {
+        if (totalsByColor.violet > 0) {
+            badgeViolet.textContent = `₹${totalsByColor.violet} placed`;
+            badgeViolet.classList.remove('hidden');
+        } else {
+            badgeViolet.classList.add('hidden');
+        }
+    }
+}
+
+async function loadMyActiveBets() {
+    try {
+        const res = await fetch(API + '/api/my-active-bets', { headers: authHeaders() });
+        const data = await res.json();
+        if (data.bets) {
+            myActiveBets = data.bets;
+            renderMyActiveBets();
+        }
+    } catch {}
 }
 
 // ─── Betting ───────────────────────────────────────────────────────────────────
 function selectColor(color) {
+    if (currentRoundTimeLeft <= 30 || !isRoundBettingOpen) {
+        return showBetStatus('🔒 Betting is locked for the last 30 seconds!', 'error');
+    }
     selectedColor = color;
     SoundFX.playChip();
     document.querySelectorAll('.color-btn').forEach(b => {
@@ -677,6 +862,13 @@ async function placeBet() {
     const amount = parseInt(document.getElementById('bet-amount').value);
     if (!amount || amount < 10) return showBetStatus('Minimum bet is ₹10', 'error');
 
+    if (currentRoundTimeLeft <= 30 || !isRoundBettingOpen) {
+        return showBetStatus('🔒 Betting is locked for the last 30 seconds of this round!', 'error');
+    }
+
+    const btn = document.getElementById('place-bet-btn');
+    if (btn) btn.disabled = true;
+
     try {
         const res = await fetch(API + '/api/bet', {
             method: 'POST',
@@ -685,41 +877,67 @@ async function placeBet() {
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error);
+
+        if (data.allMyBets) {
+            myActiveBets = data.allMyBets;
+            renderMyActiveBets();
+        }
+        if (data.newBalance !== undefined && currentUser) {
+            currentUser.balance = data.newBalance;
+            document.getElementById('balance-amount').textContent = Math.floor(data.newBalance);
+        }
+
+        showBetStatus(`✅ Bet placed: ${selectedColor.toUpperCase()} for ₹${amount}!`, 'success');
+        selectedColor = null;
+        document.querySelectorAll('.color-btn').forEach(b => b.classList.remove('selected'));
     } catch (err) {
         showBetStatus(err.message, 'error');
+    } finally {
+        if (btn && currentRoundTimeLeft > 30 && isRoundBettingOpen) {
+            btn.disabled = false;
+        }
     }
 }
 
 function showBetStatus(msg, type) {
     const el = document.getElementById('bet-status');
+    if (!el) return;
     el.textContent = msg;
     el.className = `bet-status ${type}`;
     el.classList.remove('hidden');
-    if (type === 'success') setTimeout(() => el.classList.add('hidden'), 3000);
+    if (type === 'success') setTimeout(() => el.classList.add('hidden'), 3500);
 }
 
 function hideBetStatus() {
-    document.getElementById('bet-status').classList.add('hidden');
+    const el = document.getElementById('bet-status');
+    if (el) el.classList.add('hidden');
 }
 
 // ─── Result Popup ──────────────────────────────────────────────────────────────
 function showResultPopup(data) {
     const popup = document.getElementById('result-popup');
-    document.getElementById('result-icon').textContent = data.won ? '🎉' : '😔';
-    document.getElementById('result-text').textContent = data.won ? 'You Won!' : 'You Lost';
+    if (!popup) return;
+    const hasWon = data.won || (data.payout && data.payout > 0);
+    document.getElementById('result-icon').textContent = hasWon ? '🎉' : '😔';
+    document.getElementById('result-text').textContent = hasWon ? 'You Won!' : 'Round Ended';
     const amtEl = document.getElementById('result-amount');
-    amtEl.textContent = data.won ? `+₹${data.payout}` : `Result: ${data.color.toUpperCase()}`;
-    amtEl.className = `result-amount ${data.won ? 'win' : 'lose'}`;
+    if (hasWon) {
+        amtEl.textContent = `+₹${data.payout}`;
+        amtEl.className = 'result-amount win';
+    } else {
+        amtEl.textContent = `Result: ${(data.color || '').toUpperCase()}`;
+        amtEl.className = 'result-amount lose';
+    }
     popup.classList.remove('hidden');
 
     // 🔊 Audio Ringtone: Celebration fanfare for win, gentle 2.8s chime for loss
-    if (data.won) {
+    if (hasWon) {
         SoundFX.playWin();
     } else {
         SoundFX.playLoss();
     }
 
-    setTimeout(() => popup.classList.add('hidden'), 4000);
+    setTimeout(() => popup.classList.add('hidden'), 4500);
 }
 
 function addResultDot(color) {
@@ -741,6 +959,7 @@ function showPage(name) {
 
     if (name === 'game') {
         loadColorHistory();
+        loadMyActiveBets();
         SoundFX.playGameOpen();
     }
     if (name === 'wallet') { loadProfile(); loadDepositBank(); }
@@ -1192,20 +1411,21 @@ async function loadHistory() {
 
         rounds.forEach(round => {
             addResultDot(round.result);
-            const myBet = (round.bets || []).find(b => b.userId === currentUser?.id);
-            if (myBet) {
+            const myBets = (round.bets || []).filter(b => b.userId === currentUser?.id);
+            myBets.forEach(myBet => {
+                const roundNum = round.id ? ` (Round #${String(round.id).slice(-4)})` : '';
                 const html = `
                     <div class="history-item">
                         <div class="h-color ${round.result}">${round.result.charAt(0).toUpperCase()}</div>
                         <div class="h-info">
-                            <div class="h-result">${myBet.color.toUpperCase()} → ${round.result.toUpperCase()}</div>
+                            <div class="h-result">${myBet.color.toUpperCase()} → ${round.result.toUpperCase()}${roundNum}</div>
                             <div class="h-date">${new Date(round.timestamp).toLocaleString()}</div>
                         </div>
                         <div class="h-amount ${myBet.won ? 'win' : 'lose'}">${myBet.won ? `+₹${myBet.payout}` : `-₹${myBet.amount}`}</div>
                     </div>
                 `;
                 list.innerHTML += html;
-            }
+            });
         });
 
         if (!list.innerHTML) list.innerHTML = '<div class="empty-state">No bets placed yet</div>';

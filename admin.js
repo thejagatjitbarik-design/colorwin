@@ -267,14 +267,18 @@ function updateGameUI(state) {
         toggleBetBtn.textContent = '🛠️ Maintenance Mode';
         toggleBetBtn.classList.remove('locked');
 
-        if (state.phase === 'betting' && state.bettingOpen) {
+        if (state.phase === 'betting' && state.bettingOpen && (state.timeLeft === undefined || state.timeLeft > 30)) {
             phase.textContent = '🟢 Betting Open';
-        } else if (state.phase === 'betting' && !state.bettingOpen) {
-            phase.textContent = '🔒 Bets Locked';
+            phase.style.color = 'var(--success)';
+        } else if (state.phase === 'betting' && (!state.bettingOpen || (state.timeLeft !== undefined && state.timeLeft <= 30))) {
+            phase.textContent = '🔒 Bets Locked (Last 30s)';
+            phase.style.color = '#e74c3c';
         } else if (state.phase === 'closed') {
             phase.textContent = '⏳ Result Calculating...';
+            phase.style.color = 'var(--gold)';
         } else if (state.phase === 'result') {
             phase.textContent = `✅ Result: ${(state.result || '').toUpperCase()}`;
+            phase.style.color = '#fff';
         }
     }
 
@@ -291,7 +295,20 @@ function updateGameUI(state) {
 function updateGameTimer(timeLeft) {
     const mins = Math.floor(Math.max(0, timeLeft) / 60);
     const secs = Math.max(0, timeLeft) % 60;
-    document.getElementById('game-time').textContent = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    const timeEl = document.getElementById('game-time');
+    if (timeEl) {
+        timeEl.textContent = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    }
+    const phase = document.getElementById('game-phase');
+    if (phase && !phase.textContent.includes('Maintenance') && !phase.textContent.includes('Calculating') && !phase.textContent.startsWith('✅')) {
+        if (timeLeft <= 30 && timeLeft > 0) {
+            phase.textContent = '🔒 Bets Locked (Last 30s)';
+            phase.style.color = '#e74c3c';
+        } else if (timeLeft > 30) {
+            phase.textContent = '🟢 Betting Open';
+            phase.style.color = 'var(--success)';
+        }
+    }
 }
 
 function updateBetSummary(bets) {

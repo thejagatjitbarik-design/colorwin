@@ -26,7 +26,8 @@ const RULES = {
     MIN_DEPOSIT_SINGLE: 200,    // mandatory minimum single deposit: ₹200
     MIN_REFERRALS: 3,
     MIN_BET_FOR_ACTIVE: 1,
-    ROUND_DURATION: 120,        // 2-minute round countdown
+    ROUND_DURATION: 120,        // 2-minute round countdown (1:30 min open + 30s locked)
+    LOCK_DURATION: 30,          // last 30 seconds: all bets strictly locked
     RESULT_DELAY: 10,           // delay between result and next round
     AUTO_RESULT_DELAY: 7,       // auto-result picks lowest bet 7s after 00:00
     INACTIVE_DAYS: 15,
@@ -253,7 +254,7 @@ let gameState = {
     roundId: null,
     phase: 'waiting',
     timeLeft: RULES.ROUND_DURATION,
-    bets: {},
+    bets: [], // Array of bet objects: { id, userId, username, color, amount, locked, createdAt }
     result: null,
     bettingOpen: true,
     maintenanceMode: false,
@@ -294,17 +295,33 @@ function startNewRound() {
     gameState.roundId = Date.now();
     gameState.phase = 'betting';
     gameState.timeLeft = RULES.ROUND_DURATION;
-    gameState.bets = {};
+    gameState.bets = [];
     gameState.result = null;
     gameState.bettingOpen = !gameState.maintenanceMode;
 
-    io.emit('round:new', { roundId: gameState.roundId, timeLeft: gameState.timeLeft });
+    io.emit('round:new', {
+        roundId: gameState.roundId,
+        timeLeft: gameState.timeLeft,
+        lockDuration: RULES.LOCK_DURATION
+    });
     io.emit('game:state', getPublicState());
+    io.to('admin_room').emit('bets:updated', getLiveBets());
 
     timerInterval = setInterval(() => {
         if (gameState.phase !== 'betting') return;
         gameState.timeLeft -= 1;
-        io.emit('timer:tick', { timeLeft: gameState.timeLeft });
+
+        // When reaching last 30 seconds: STRICTLY LOCK ALL BETS!
+        if (gameState.timeLeft <= RULES.LOCK_DURATION && gameState.bettingOpen) {
+            gameState.bettingOpen = false;
+            io.emit('bets:locked', { timeLeft: gameState.timeLeft, lockDuration: RULES.LOCK_DURATION });
+            io.emit('game:state', getPublicState());
+        }
+
+        io.emit('timer:tick', {
+            timeLeft: gameState.timeLeft,
+            bettingOpen: gameState.bettingOpen && gameState.timeLeft > RULES.LOCK_DURATION
+        });
 
         if (gameState.timeLeft <= 0) {
             clearInterval(timerInterval);
@@ -333,18 +350,32 @@ function getPublicState() {
         phase: gameState.phase,
         timeLeft: gameState.timeLeft,
         result: gameState.result,
-        bettingOpen: gameState.bettingOpen,
+        bettingOpen: gameState.bettingOpen && gameState.timeLeft > RULES.LOCK_DURATION,
+        lockDuration: RULES.LOCK_DURATION,
         maintenanceMode: gameState.maintenanceMode,
         autoResultMode: gameState.autoResultMode
     };
 }
 
 function getLiveBets() {
-    const summary = { red: { count: 0, total: 0 }, green: { count: 0, total: 0 }, violet: { count: 0, total: 0 } };
-    for (const bet of Object.values(gameState.bets)) {
-        if (summary[bet.color]) { summary[bet.color].count++; summary[bet.color].total += bet.amount; }
+    const summary = {
+        red: { count: 0, total: 0 },
+        green: { count: 0, total: 0 },
+        violet: { count: 0, total: 0 },
+        totalBetters: 0,
+        totalBetsCount: 0
+    };
+    const betsList = Array.isArray(gameState.bets) ? gameState.bets : Object.values(gameState.bets || {});
+    const betters = new Set();
+    for (const bet of betsList) {
+        if (summary[bet.color]) {
+            summary[bet.color].count++;
+            summary[bet.color].total += bet.amount;
+        }
+        if (bet.userId) betters.add(bet.userId);
     }
-    summary.totalBetters = Object.keys(gameState.bets).length;
+    summary.totalBetters = betters.size;
+    summary.totalBetsCount = betsList.length;
     return summary;
 }
 
@@ -358,9 +389,12 @@ function settleRound(result) {
     const db = loadDB();
     let totalBet = 0, totalPayout = 0;
     const betSummary = [];
+    const userRoundResults = {}; // userId -> { user, totalBet, totalPayout, bets: [] }
 
-    for (const [userId, bet] of Object.entries(gameState.bets)) {
-        const user = db.users.find(u => u.id === userId);
+    const betsList = Array.isArray(gameState.bets) ? gameState.bets : Object.values(gameState.bets || {});
+
+    for (const bet of betsList) {
+        const user = db.users.find(u => u.id === bet.userId);
         if (!user) continue;
         const won = bet.color === result;
         const payout = won ? bet.amount * 2 : 0;
@@ -368,10 +402,36 @@ function settleRound(result) {
         user.totalBet = (user.totalBet || 0) + bet.amount;
         user.totalWon = (user.totalWon || 0) + payout;
         user.totalBetsPlaced = (user.totalBetsPlaced || 0) + 1;
-        touchActivity(db, userId);
-        totalBet += bet.amount; totalPayout += payout;
-        betSummary.push({ userId, username: user.username, color: bet.color, amount: bet.amount, won, payout });
-        io.to(`user_${userId}`).emit('bet:result', { won, payout, newBalance: user.balance, color: result });
+        touchActivity(db, user.id);
+        totalBet += bet.amount;
+        totalPayout += payout;
+        betSummary.push({
+            id: bet.id,
+            userId: user.id,
+            username: user.username,
+            color: bet.color,
+            amount: bet.amount,
+            won,
+            payout
+        });
+
+        if (!userRoundResults[user.id]) {
+            userRoundResults[user.id] = {
+                user,
+                totalBet: 0,
+                totalPayout: 0,
+                bets: []
+            };
+        }
+        userRoundResults[user.id].totalBet += bet.amount;
+        userRoundResults[user.id].totalPayout += payout;
+        userRoundResults[user.id].bets.push({
+            id: bet.id,
+            color: bet.color,
+            amount: bet.amount,
+            won,
+            payout
+        });
 
         // 4-Leg Multi-Tier Referral Commission on every bet:
         // Leg 1 (direct referrer): 0.04%
@@ -390,7 +450,6 @@ function settleRound(result) {
                 visited.add(parent.id);
 
                 const rate = RULES.LEG_COMMISSION_RATES[leg] || 0.0001;
-                // Commission is calculated on bet amount (turnover): Leg 1: 0.04%, Legs 2-4: 0.01%
                 const rawCommission = bet.amount * rate;
                 let commission = +(rawCommission.toFixed(2));
                 if (commission === 0 && rawCommission > 0) commission = 0.01;
@@ -434,6 +493,20 @@ function settleRound(result) {
                 io.to(`user_${referrer.id}`).emit('balance:updated', { balance: referrer.balance });
             }
         }
+    }
+
+    // Emit consolidated per-user round result
+    for (const [userId, resData] of Object.entries(userRoundResults)) {
+        const won = resData.totalPayout > 0;
+        io.to(`user_${userId}`).emit('bet:result', {
+            won,
+            payout: resData.totalPayout,
+            totalBet: resData.totalBet,
+            netProfit: +(resData.totalPayout - resData.totalBet).toFixed(2),
+            newBalance: resData.user.balance,
+            color: result,
+            bets: resData.bets
+        });
     }
 
     const round = {
@@ -1364,11 +1437,11 @@ app.post('/api/bet', authMiddleware, (req, res) => {
     if (!['red', 'green', 'violet'].includes(color)) return res.status(400).json({ error: 'Invalid color' });
     if (!amount || isNaN(amount) || amount < 10) return res.status(400).json({ error: 'Minimum bet is ₹10' });
     if (gameState.maintenanceMode) return res.status(400).json({ error: 'Game is currently in Maintenance Mode. Please check back shortly.' });
-    if (gameState.phase !== 'betting' || !gameState.bettingOpen) return res.status(400).json({ error: 'Betting is closed' });
-    if (gameState.timeLeft <= 5) return res.status(400).json({ error: 'Too late! Last 5 seconds' });
+    if (gameState.phase !== 'betting' || !gameState.bettingOpen || gameState.timeLeft <= RULES.LOCK_DURATION) {
+        return res.status(400).json({ error: 'Betting is locked for the last 30 seconds of this round' });
+    }
 
     const userId = req.user.id;
-    if (gameState.bets[userId]) return res.status(400).json({ error: 'Already placed a bet this round' });
     const db = loadDB();
     const user = db.users.find(u => u.id === userId);
     if (!user) return res.status(404).json({ error: 'User not found' });
@@ -1377,10 +1450,42 @@ app.post('/api/bet', authMiddleware, (req, res) => {
     user.balance = +(user.balance - amount).toFixed(2);
     touchActivity(db, userId);
     saveDB(db);
-    gameState.bets[userId] = { color, amount: Number(amount), locked: true };
-    io.to(`user_${userId}`).emit('bet:placed', { color, amount, newBalance: user.balance });
+
+    const bet = {
+        id: Date.now().toString() + '_' + Math.random().toString(36).substr(2, 4),
+        userId,
+        username: user.username,
+        color,
+        amount: Number(amount),
+        locked: true,
+        createdAt: new Date().toISOString()
+    };
+    if (!Array.isArray(gameState.bets)) gameState.bets = [];
+    gameState.bets.push(bet);
+
+    const myRoundBets = gameState.bets
+        .filter(b => b.userId === userId)
+        .map(b => ({ id: b.id, color: b.color, amount: b.amount }));
+
+    io.to(`user_${userId}`).emit('bet:placed', {
+        bet,
+        allMyBets: myRoundBets,
+        newBalance: user.balance
+    });
     io.to('admin_room').emit('bets:updated', getLiveBets());
-    res.json({ success: true, newBalance: user.balance });
+    res.json({ success: true, bet, allMyBets: myRoundBets, newBalance: user.balance });
+});
+
+app.get('/api/my-active-bets', authMiddleware, (req, res) => {
+    const myRoundBets = (Array.isArray(gameState.bets) ? gameState.bets : [])
+        .filter(b => b.userId === req.user.id)
+        .map(b => ({ id: b.id, color: b.color, amount: b.amount }));
+    res.json({
+        bets: myRoundBets,
+        bettingOpen: gameState.bettingOpen && gameState.timeLeft > RULES.LOCK_DURATION,
+        timeLeft: gameState.timeLeft,
+        lockDuration: RULES.LOCK_DURATION
+    });
 });
 
 app.get('/api/history', authMiddleware, (req, res) => res.json(resultHistory.slice(0, 20)));
@@ -2033,7 +2138,7 @@ app.post('/api/admin/system/reset-all', adminOnly, async (req, res) => {
         gameState.roundId = 1;
         gameState.phase = 'betting';
         gameState.timeLeft = RULES.ROUND_DURATION;
-        gameState.bets = {};
+        gameState.bets = [];
         gameState.bettingOpen = true;
         resultHistory = [];
 
@@ -2417,6 +2522,12 @@ io.on('connection', (socket) => {
             socket.join(`user_${user.id}`);
             socket.userId = user.id;
             if (user.role === 'admin' || user.role === 'staff') socket.join('admin_room');
+
+            // Send user their active bets in the current round
+            const myRoundBets = (Array.isArray(gameState.bets) ? gameState.bets : [])
+                .filter(b => b.userId === user.id)
+                .map(b => ({ id: b.id, color: b.color, amount: b.amount }));
+            socket.emit('round:my_bets', { bets: myRoundBets });
         } catch {}
     });
 });

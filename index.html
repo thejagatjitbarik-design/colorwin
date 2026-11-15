@@ -372,14 +372,17 @@
                         <button class="color-btn red" data-color="red" onclick="selectColor('red')">
                             <span class="color-name">Red</span>
                             <span class="color-multi">2x</span>
+                            <span class="color-bet-badge hidden" id="color-badge-red" style="font-size:0.7rem;background:rgba(0,0,0,0.45);border-radius:6px;padding:2px 6px;margin-top:4px">₹0</span>
                         </button>
                         <button class="color-btn violet" data-color="violet" onclick="selectColor('violet')">
                             <span class="color-name">Violet</span>
                             <span class="color-multi">2x</span>
+                            <span class="color-bet-badge hidden" id="color-badge-violet" style="font-size:0.7rem;background:rgba(0,0,0,0.45);border-radius:6px;padding:2px 6px;margin-top:4px">₹0</span>
                         </button>
                         <button class="color-btn green" data-color="green" onclick="selectColor('green')">
                             <span class="color-name">Green</span>
                             <span class="color-multi">2x</span>
+                            <span class="color-bet-badge hidden" id="color-badge-green" style="font-size:0.7rem;background:rgba(0,0,0,0.45);border-radius:6px;padding:2px 6px;margin-top:4px">₹0</span>
                         </button>
                     </div>
                     <div class="bet-controls">
@@ -395,6 +398,15 @@
                         </div>
                     </div>
                     <div id="bet-status" class="bet-status hidden"></div>
+
+                    <!-- Live Active Bets for Current Round (Multiple Bets Supported) -->
+                    <div id="active-round-bets" class="hidden" style="margin-top:14px;background:rgba(255,255,255,0.04);border:1px solid var(--card-border);border-radius:12px;padding:12px 14px">
+                        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+                            <span style="font-size:0.78rem;font-weight:700;color:var(--text-dim);letter-spacing:0.5px">🎯 YOUR BETS THIS ROUND (<span id="arb-count">0</span>)</span>
+                            <span id="arb-total" style="font-size:0.82rem;font-weight:700;color:var(--accent)">Total: ₹0</span>
+                        </div>
+                        <div id="arb-list" style="display:flex;flex-wrap:wrap;gap:8px"></div>
+                    </div>
                 </div>
 
                 <!-- Recent 10 Winning Colors Quick View -->
