@@ -141,6 +141,26 @@ async function initDatabase() {
             console.error('⚠️ MongoDB Atlas error (using local db.json):', err.message);
         }
     }
+
+    // Ensure Super Admin accounts can never carry stale suspension flags or expire due to inactivity
+    if (inMemoryDB && Array.isArray(inMemoryDB.users)) {
+        let adminRepaired = false;
+        const nowIso = new Date().toISOString();
+        for (const u of inMemoryDB.users) {
+            if (u.role === 'admin') {
+                if (u.forceSuspended || u.active === false) {
+                    u.forceSuspended = false;
+                    u.active = true;
+                    adminRepaired = true;
+                }
+                u.lastActiveAt = nowIso;
+            }
+        }
+        if (adminRepaired) {
+            saveDB(inMemoryDB);
+            console.log('🛡️ Repaired Super Admin account status (cleared suspension flags).');
+        }
+    }
 }
 
 function loadDB() {
@@ -238,6 +258,7 @@ function checkWithdrawalEligibility(user, db) {
 
 // ─── Inactivity Check ──────────────────────────────────────────────────────────
 function isUserSuspended(user) {
+    if (!user || user.role === 'admin' || user.role === 'staff') return false;
     if (user.forceSuspended) return true;
     if (!user.lastActiveAt) return false;
     const diffDays = (Date.now() - new Date(user.lastActiveAt).getTime()) / (1000 * 60 * 60 * 24);
@@ -579,7 +600,7 @@ function authMiddleware(req, res, next) {
         const decoded = jwt.verify(token, JWT_SECRET);
         req.user = decoded;
 
-        if (decoded.role !== 'admin') {
+        if (decoded.role !== 'admin' && decoded.role !== 'staff') {
             const db = loadDB();
             const user = db.users.find(u => u.id === decoded.id);
             if (!user) return res.status(401).json({ error: 'User not found' });
@@ -592,7 +613,7 @@ function authMiddleware(req, res, next) {
                 });
             }
 
-            // Check 15-day inactivity
+            // Check 15-day inactivity (regular players only)
             if (isUserSuspended(user)) {
                 return res.status(403).json({
                     error: 'Account suspended due to inactivity (15+ days). Contact support.',
@@ -789,7 +810,14 @@ app.post('/api/login', async (req, res) => {
         return res.status(400).json({ error: `User ID '@${username.trim()}' is not registered. Please register first or click 'Raise Ticket Before Login'.` });
     }
 
-    if (user.active === false || user.forceSuspended) {
+    const isSuperAdmin = user.role === 'admin';
+    const isStaffAccount = isStaff || user.role === 'staff';
+
+    if (isSuperAdmin) {
+        // Super Admin can never be banned, deactivated, or suspended
+        user.forceSuspended = false;
+        user.active = true;
+    } else if (user.active === false || (!isStaffAccount && user.forceSuspended)) {
         return res.status(403).json({ error: `Account '@${user.username}' has been deactivated. Please contact administrator.`, suspended: true });
     }
 
@@ -798,14 +826,18 @@ app.post('/api/login', async (req, res) => {
         return res.status(400).json({ error: `Incorrect password for '@${user.username}'. Please check your password or click 'Raise Ticket / Forgot Password'.` });
     }
 
-    if (!isStaff && isUserSuspended(user)) {
+    if (!isSuperAdmin && !isStaffAccount && isUserSuspended(user)) {
         return res.status(403).json({ error: 'Account suspended due to inactivity (15+ days). Contact support.', suspended: true });
     }
 
     // Single Device Enforcement: Invalidate previous session and notify previous device
     const sessionToken = crypto.randomBytes(16).toString('hex');
     user.sessionToken = sessionToken;
-    if (!isStaff) touchActivity(db, user.id);
+    if (!isStaffAccount) {
+        touchActivity(db, user.id);
+    } else {
+        user.lastActiveAt = new Date().toISOString();
+    }
     saveDB(db);
 
     io.to(`user_${user.id}`).emit('session:replaced', {
@@ -1983,8 +2015,14 @@ app.post('/api/admin/users/:id/reactivate', requirePermission('users'), (req, re
 
 app.post('/api/admin/users/:id/suspend', requirePermission('users'), (req, res) => {
     const db = loadDB();
+    if (db.staff && db.staff.find(s => s.id === req.params.id)) {
+        return res.status(403).json({ error: 'Admin and Staff accounts are permanently protected from suspension.' });
+    }
     const user = db.users.find(u => u.id === req.params.id);
     if (!user) return res.status(404).json({ error: 'Not found' });
+    if (user.role === 'admin' || user.role === 'staff') {
+        return res.status(403).json({ error: 'Admin and Staff accounts are permanently protected from suspension.' });
+    }
     user.forceSuspended = true;
     saveDB(db);
     res.json({ success: true });
